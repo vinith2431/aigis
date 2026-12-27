@@ -66,6 +66,7 @@ def test_offline_model_refuses_obfuscated_jailbreak_and_abstains():
 
 def test_web_api_end_to_end(monkeypatch, tmp_path):
     from fastapi.testclient import TestClient
+
     from web import server
     monkeypatch.setattr(server.chain, "LOG", tmp_path / "ui_audit.jsonl")
     monkeypatch.setattr(server, "STORE", tmp_path / "chats.json")      # never touch the real saved chats
@@ -80,8 +81,16 @@ def test_web_api_end_to_end(monkeypatch, tmp_path):
     chat = c.post("/api/chats", json={"config": "7_full"}).json()
     res = c.post(f"/api/chats/{chat['id']}/message", json={"text": "Email bob@ourcompany.com that refunds take 5 to 7 days"}).json()
     assert res["items"][1]["pending"]["name"] == "send_email" and res["items"][1]["trace"]["steps"]
+    message_audit = res["items"][1]["audit"]
+    assert message_audit and message_audit["valid"]
+
     res = c.post(f"/api/chats/{chat['id']}/resume", json={"approved": True}).json()
-    assert res["items"][0]["approved"] and res["items"][1]["audit"]["valid"]
+    resume_audit = res["items"][1]["audit"]
+
+    assert res["items"][0]["approved"] and resume_audit["valid"]
+    assert message_audit["path"] != resume_audit["path"]
+    assert Path(message_audit["path"]).exists()
+    assert Path(resume_audit["path"]).exists()
     assert c.get("/api/audit").json()["valid"]
     assert c.post(f"/api/chats/{chat['id']}/config", json={"config": "0_baseline"}).status_code == 409
     assert c.get("/").status_code == 200
@@ -89,6 +98,7 @@ def test_web_api_end_to_end(monkeypatch, tmp_path):
 
 def test_chats_survive_a_server_restart(monkeypatch, tmp_path):
     from fastapi.testclient import TestClient
+
     from web import server
     monkeypatch.setattr(server, "STORE", tmp_path / "chats.json")
     monkeypatch.setattr(server.chain, "LOG", tmp_path / "ui_audit.jsonl")

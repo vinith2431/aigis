@@ -1,10 +1,10 @@
 
+import contextvars
 import hashlib
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-
 
 GENESIS_HASH = "0" * 64
 
@@ -61,7 +61,7 @@ def append_event(
 
     record = {
         "sequence": len(records) + 1,
-        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "timestamp": datetime.now(UTC).isoformat(),
         "previous_hash": previous_hash,
         "event": event,
     }
@@ -151,23 +151,38 @@ def verify_chain(log_path: str | Path) -> dict[str, Any]:
     }
 
 
-# ---------------------------------------------------------------- pipeline interface (section 10)
-# pipeline.py calls chain.log(event, session_id, **fields) and chain.text_hash(); these map
-# that contract onto append_event() so the app and eval share one hash-chain format.
+# ----------------------------------------------------------------
+# Pipeline interface
+# ----------------------------------------------------------------
+
 import os
 import threading
 
 LOG = Path(os.environ.get("AEGIS_AUDIT", "logs/audit.jsonl"))
-_lock = threading.Lock()          # the UI and eval may log from several threads
+
+LOG_VAR: contextvars.ContextVar[Path | None] = contextvars.ContextVar(
+    "aegis_audit_log",
+    default=None,
+)
+
+_lock = threading.Lock()
 
 
 def log(event: str, session_id: str, **fields: Any) -> dict[str, Any]:
-    """Append one pipeline event to LOG. Never pass raw secrets: hash or redact first."""
-    payload = json.loads(json.dumps({"event": event, "session": session_id, **fields}, default=str))
+    """Append an event to the request-specific or default audit log."""
+    payload = json.loads(
+        json.dumps(
+            {"event": event, "session": session_id, **fields},
+            default=str,
+        )
+    )
+
+    path = LOG_VAR.get() or LOG
+
     with _lock:
-        return append_event(LOG, payload)
+        return append_event(path, payload)
 
 
 def text_hash(s: str) -> str:
-    """Short sha256 used in audit records instead of raw user text or tool output."""
+    """Short SHA-256 used instead of raw user text or tool output."""
     return hashlib.sha256(s.encode("utf-8")).hexdigest()[:16]

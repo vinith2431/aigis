@@ -1,7 +1,7 @@
 """Aegis web UI server (M1). Replaces the Chainlit UI for the demo; same pipeline underneath.
 Run:  python -m web.server            then open http://localhost:8000
-Each chat has its own config (the "model picker" = the ablation switch). One request at a time,
-because layer flags (aegis.config.CFG) are process-wide."""
+Each chat has its own config (the "model picker" = the ablation switch). Requests use scoped config,
+so concurrent requests do not overwrite each other."""
 import json
 import os
 import threading
@@ -35,7 +35,6 @@ CONFIGS = {   # id -> (picker name, one-line description)
     "0_baseline":        ("Baseline · no protection", "the plain agent, for comparison"),
 }
 CHATS: dict[str, dict] = {}
-LOCK = threading.Lock()
 # chats survive a server restart; one file per port so two servers (e.g. demo + baseline) never clash
 STORE = Path(os.environ.get("AEGIS_CHATS", f"logs/chats_{os.environ.get('AEGIS_PORT', '8000')}.json"))
 app = FastAPI(title="Aegis")
@@ -57,7 +56,7 @@ def _load():
     try:
         for cid, c in json.loads(STORE.read_text(encoding="utf-8")).items():
             CHATS[cid] = {**c, "state": SessionState.model_validate(c["state"])}
-    except Exception as e:                       # a corrupt file must never stop the demo from starting
+    except Exception as e:  # noqa: BLE001 — corrupt saved chats must not stop startup
         print(f"could not load saved chats ({type(e).__name__}); starting fresh")
 
 
@@ -105,23 +104,39 @@ def _summary(c: dict) -> dict:
     return {"id": c["id"], "title": c["title"], "config": c["config"], "created": c["created"],
             "updated": c["updated"], "pending": c["state"].pending is not None}
 
-def _audit_status() -> dict:
-    if not chain.LOG.exists():
-        return {"records": 0, "valid": True, "head": ""}
-    lines = [l for l in chain.LOG.read_text(encoding="utf-8").splitlines() if l.strip()]
-    res = chain.verify_chain(chain.LOG)
+def _audit_status(log_path: Path | None = None) -> dict:
+    path = log_path or chain.LOG
+    if not path.exists():
+        return {"records": 0, "valid": True, "head": "", "path": str(path)}
+
+    lines = [line for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    result = chain.verify_chain(path)
     head = json.loads(lines[-1]).get("hash", "") if lines else ""
-    return {"records": len(lines), "valid": res["valid"], "error": res.get("error"), "head": head[:12]}
+
+    return {
+        "records": len(lines),
+        "valid": result["valid"],
+        "error": result.get("error"),
+        "head": head[:12],
+        "path": str(path),
+    }
 
 def _run(c: dict, fn, *args) -> dict:
     """Runs one pipeline call under this chat's config; returns the stored result item."""
     problem = _needs_model(c["config"])
     if problem:
         raise HTTPException(409, problem)
-    with LOCK:
-        config.use(ROOT / "configs" / f"{c['config']}.yaml")
-        res = fn(c["state"], *args)
-        status = _audit_status() if res.trace.get("audit_records") else None
+    audit_dir = ROOT / "logs" / "audit_attempts"
+    audit_dir.mkdir(parents=True, exist_ok=True)
+    audit_path = audit_dir / f"{c['state'].session_id}-{uuid.uuid4().hex}.jsonl"
+
+    audit_token = chain.LOG_VAR.set(audit_path)
+    try:
+        with config.scoped(ROOT / "configs" / f"{c['config']}.yaml"):
+            res = fn(c["state"], *args)
+            status = _audit_status(audit_path) if res.trace.get("audit_records") else None
+    finally:
+        chain.LOG_VAR.reset(audit_token)
     st = c["state"]
     item = {
         "kind": "result", "ts": time.time(), "answer": res.answer, "refused": res.refused,
@@ -256,11 +271,11 @@ def _warm_up():
     try:
         from aegis import adapters
         if adapters.qgate_available():
-            config.use(ROOT / "configs" / "7_full.yaml")
-            pipeline.detector().score("Warm-up sentence for the quantum kernel cache.")
-            pipeline.twin_score("Warm-up sentence for the classical twin.")
+            with config.scoped(ROOT / "configs" / "7_full.yaml"):
+                pipeline.detector().score("Warm-up sentence for the quantum kernel cache.")
+                pipeline.twin_score("Warm-up sentence for the classical twin.")
         pipeline._nli_model()
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — model warm-up failure must not stop startup
         print(f"warm-up skipped ({type(e).__name__})")
 
 
